@@ -29,7 +29,10 @@ jobs:
           mkdir -p android-app/app/src/main/java/com/procalc/counter
           mkdir -p android-app/app/src/main/res/values
 
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
+          ZIP_FILE=""
+          [ -f "pro-calc-counter-v1.0-voice-sound.zip" ] && ZIP_FILE="pro-calc-counter-v1.0-voice-sound.zip"
+          [ -z "$ZIP_FILE" ] && ZIP_FILE=$(ls *.zip 2>/dev/null | sort -r | head -n 1 || true)
+
           if [ -n "$ZIP_FILE" ]; then
             echo "Extracting $ZIP_FILE..."
             unzip -o "$ZIP_FILE" -d android-app/app/src/main/assets/
@@ -99,8 +102,8 @@ jobs:
                   applicationId 'com.procalc.counter'
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
               buildTypes {
                   release {
@@ -138,6 +141,9 @@ jobs:
                   <package android:name="com.whatsapp" />
                   <package android:name="com.whatsapp.w4b" />
                   <intent>
+                      <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                  </intent>
+                  <intent>
                       <action android:name="android.intent.action.VIEW" />
                       <data android:scheme="https" />
                   </intent>
@@ -171,11 +177,16 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.content.ActivityNotFoundException;
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.graphics.Color;
+          import android.media.AudioAttributes;
+          import android.media.SoundPool;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
@@ -183,17 +194,27 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.util.ArrayList;
 
           public class MainActivity extends Activity {
               private static final int FILE_REQ = 101;
+              private static final int VOICE_REQ = 103;
               private WebView webView;
               private ValueCallback<Uri[]> fileCallback;
+              private SoundPool soundPool;
+              private int sndNum = 0, sndOp = 0, sndEq = 0, sndAc = 0;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   getWindow().setStatusBarColor(Color.BLACK);
                   getWindow().setNavigationBarColor(Color.BLACK);
+
+                  initNativeClickSounds();
 
                   webView = new WebView(this);
                   webView.setBackgroundColor(Color.BLACK);
@@ -209,6 +230,8 @@ jobs:
                   s.setAllowUniversalAccessFromFileURLs(true);
                   s.setMediaPlaybackRequiresUserGesture(false);
                   s.setSupportMultipleWindows(false);
+
+                  webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
                   webView.setWebViewClient(new WebViewClient() {
                       @Override
@@ -254,6 +277,114 @@ jobs:
                   webView.loadUrl("file:///android_asset/index.html");
               }
 
+              private void initNativeClickSounds() {
+                  try {
+                      AudioAttributes attrs = new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_MEDIA)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build();
+                      soundPool = new SoundPool.Builder()
+                          .setMaxStreams(6)
+                          .setAudioAttributes(attrs)
+                          .build();
+                      sndNum = soundPool.load(createClickWav("click_num.wav", 680.0, 220.0, 0.036, 0.85), 1);
+                      sndOp  = soundPool.load(createClickWav("click_op.wav",  840.0, 260.0, 0.040, 0.88), 1);
+                      sndEq  = soundPool.load(createClickWav("click_eq.wav", 1020.0, 520.0, 0.058, 0.92), 1);
+                      sndAc  = soundPool.load(createClickWav("click_ac.wav",  440.0, 150.0, 0.045, 0.88), 1);
+                  } catch (Exception ignored) {}
+              }
+
+              private String createClickWav(String name, double startHz, double endHz, double durationSec, double amp) throws Exception {
+                  int sampleRate = 22050;
+                  int numSamples = (int) (sampleRate * durationSec);
+                  int dataSize = numSamples * 2;
+                  byte[] wav = new byte[44 + dataSize];
+
+                  // Standard 16-bit mono PCM WAV header
+                  wav[0]='R'; wav[1]='I'; wav[2]='F'; wav[3]='F';
+                  putIntLE(wav, 4, 36 + dataSize);
+                  wav[8]='W'; wav[9]='A'; wav[10]='V'; wav[11]='E';
+                  wav[12]='f'; wav[13]='m'; wav[14]='t'; wav[15]=' ';
+                  putIntLE(wav, 16, 16);
+                  putShortLE(wav, 20, 1);
+                  putShortLE(wav, 22, 1);
+                  putIntLE(wav, 24, sampleRate);
+                  putIntLE(wav, 28, sampleRate * 2);
+                  putShortLE(wav, 32, 2);
+                  putShortLE(wav, 34, 16);
+                  wav[36]='d'; wav[37]='a'; wav[38]='t'; wav[39]='a';
+                  putIntLE(wav, 40, dataSize);
+
+                  double phase = 0.0;
+                  for (int i = 0; i < numSamples; i++) {
+                      double t = (double) i / numSamples;
+                      double freq = startHz * Math.pow(endHz / startHz, t);
+                      phase += 2.0 * Math.PI * freq / sampleRate;
+                      double env = Math.pow(1.0 - t, 2.2);
+                      if (i < 24) env *= (i / 24.0);
+                      double sample = Math.sin(phase) * env * amp;
+                      short pcm = (short) Math.max(-32767, Math.min(32767, (int) (sample * 32767)));
+                      int idx = 44 + i * 2;
+                      wav[idx] = (byte) (pcm & 0xff);
+                      wav[idx + 1] = (byte) ((pcm >> 8) & 0xff);
+                  }
+
+                  File out = new File(getCacheDir(), name);
+                  try (FileOutputStream fos = new FileOutputStream(out)) {
+                      fos.write(wav);
+                  }
+                  return out.getAbsolutePath();
+              }
+
+              private void putIntLE(byte[] b, int o, int v) {
+                  b[o] = (byte) (v & 0xff);
+                  b[o + 1] = (byte) ((v >> 8) & 0xff);
+                  b[o + 2] = (byte) ((v >> 16) & 0xff);
+                  b[o + 3] = (byte) ((v >> 24) & 0xff);
+              }
+
+              private void putShortLE(byte[] b, int o, int v) {
+                  b[o] = (byte) (v & 0xff);
+                  b[o + 1] = (byte) ((v >> 8) & 0xff);
+              }
+
+              public class AndroidBridge {
+                  @JavascriptInterface
+                  public void playClick(String type) {
+                      if (soundPool == null) return;
+                      int id = sndNum;
+                      if ("eq".equals(type)) id = sndEq;
+                      else if ("op".equals(type)) id = sndOp;
+                      else if ("ac".equals(type)) id = sndAc;
+                      if (id != 0) {
+                          soundPool.play(id, 0.95f, 0.95f, 1, 0, 1.0f);
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void startVoice(final String lang) {
+                      runOnUiThread(() -> {
+                          String useLang = (lang != null && !lang.isEmpty()) ? lang : "ta-IN";
+                          Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang);
+                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, useLang);
+                          intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+                          intent.putExtra(RecognizerIntent.EXTRA_PROMPT,
+                              "ta-IN".equals(useLang)
+                                  ? "தமிழில் பேசுங்கள்... (எ.கா: 500 கூட்டல் 200)"
+                                  : "Speak calculation... (e.g. 500 plus 18 percent)");
+                          try {
+                              startActivityForResult(intent, VOICE_REQ);
+                          } catch (ActivityNotFoundException e) {
+                              webView.evaluateJavascript(
+                                  "window.onAndroidVoiceError && window.onAndroidVoiceError('Google Voice Typing not installed');",
+                                  null);
+                          }
+                      });
+                  }
+              }
+
               @Override
               protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                   super.onActivityResult(requestCode, resultCode, data);
@@ -262,7 +393,30 @@ jobs:
                           ? new Uri[]{ data.getData() } : null;
                       fileCallback.onReceiveValue(result);
                       fileCallback = null;
+                  } else if (requestCode == VOICE_REQ) {
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                          if (matches != null && !matches.isEmpty()) {
+                              String json = new JSONArray(matches).toString();
+                              webView.evaluateJavascript(
+                                  "window.onAndroidVoiceResult && window.onAndroidVoiceResult(" + JSONObject.quote(json) + ");",
+                                  null);
+                              return;
+                          }
+                      }
+                      webView.evaluateJavascript(
+                          "window.onAndroidVoiceError && window.onAndroidVoiceError('cancelled');",
+                          null);
                   }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (soundPool != null) {
+                      soundPool.release();
+                      soundPool = null;
+                  }
+                  super.onDestroy();
               }
 
               @Override
@@ -284,10 +438,10 @@ jobs:
       - name: Prepare APK Artifact
         run: |
           mkdir -p out
-          cp android-app/app/build/outputs/apk/debug/app-debug.apk out/ProCalc-v1.0.apk
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk out/ProCalc-v1.1.apk
 
-      - name: Upload ProCalc-v1.0.apk
+      - name: Upload ProCalc-v1.1.apk
         uses: actions/upload-artifact@v4
         with:
-          name: ProCalc-v1.0-APK
-          path: out/ProCalc-v1.0.apk
+          name: ProCalc-v1.1-APK
+          path: out/ProCalc-v1.1.apk
