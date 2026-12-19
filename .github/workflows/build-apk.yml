@@ -30,11 +30,11 @@ jobs:
           mkdir -p android-app/app/src/main/res/values
 
           ZIP_FILE=""
-          [ -f "pro-calc-counter-v1.0-voice-sound.zip" ] && ZIP_FILE="pro-calc-counter-v1.0-voice-sound.zip"
-          [ -z "$ZIP_FILE" ] && ZIP_FILE=$(ls *.zip 2>/dev/null | sort -r | head -n 1 || true)
+          [ -f "pro-calc-counter-v1.1.zip" ] && ZIP_FILE="pro-calc-counter-v1.1.zip"
+          [ -z "$ZIP_FILE" ] && ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
 
           if [ -n "$ZIP_FILE" ]; then
-            echo "Extracting $ZIP_FILE..."
+            echo ">>> EXTRACTING ZIP: $ZIP_FILE <<<"
             unzip -o "$ZIP_FILE" -d android-app/app/src/main/assets/
           elif [ -f "index.html" ]; then
             cp -f index.html android-app/app/src/main/assets/
@@ -102,7 +102,7 @@ jobs:
                   applicationId 'com.procalc.counter'
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
+                  versionCode 4
                   versionName '1.1'
               }
               buildTypes {
@@ -140,6 +140,10 @@ jobs:
               <queries>
                   <package android:name="com.whatsapp" />
                   <package android:name="com.whatsapp.w4b" />
+                  <package android:name="com.google.android.googlequicksearchbox" />
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
                   <intent>
                       <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
                   </intent>
@@ -177,7 +181,6 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
-          import android.content.ActivityNotFoundException;
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.graphics.Color;
@@ -185,7 +188,9 @@ jobs:
           import android.media.SoundPool;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.speech.RecognitionListener;
           import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
           import android.webkit.JavascriptInterface;
           import android.webkit.PermissionRequest;
           import android.webkit.ValueCallback;
@@ -202,11 +207,15 @@ jobs:
 
           public class MainActivity extends Activity {
               private static final int FILE_REQ = 101;
-              private static final int VOICE_REQ = 103;
+              private static final int AUDIO_PERM_REQ = 102;
               private WebView webView;
               private ValueCallback<Uri[]> fileCallback;
               private SoundPool soundPool;
               private int sndNum = 0, sndOp = 0, sndEq = 0, sndAc = 0;
+
+              private SpeechRecognizer speechRecognizer;
+              private boolean isListening = false;
+              private String pendingVoiceLang = null;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -255,7 +264,7 @@ jobs:
                           runOnUiThread(() -> {
                               if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                                   != PackageManager.PERMISSION_GRANTED) {
-                                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 102);
+                                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, AUDIO_PERM_REQ);
                               }
                               request.grant(request.getResources());
                           });
@@ -275,6 +284,91 @@ jobs:
                   });
 
                   webView.loadUrl("file:///android_asset/index.html");
+              }
+
+              private void startSilentVoice(String lang) {
+                  if (isListening && speechRecognizer != null) {
+                      speechRecognizer.stopListening();
+                      isListening = false;
+                      webView.post(() -> webView.evaluateJavascript(
+                          "window.onAndroidVoiceError && window.onAndroidVoiceError('cancelled');", null));
+                      return;
+                  }
+
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      webView.post(() -> webView.evaluateJavascript(
+                          "window.onAndroidVoiceError && window.onAndroidVoiceError('Google Speech Service not available');", null));
+                      return;
+                  }
+
+                  if (speechRecognizer != null) {
+                      speechRecognizer.destroy();
+                      speechRecognizer = null;
+                  }
+
+                  final String useLang = (lang != null && !lang.isEmpty()) ? lang : "ta-IN";
+                  speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                  speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                      @Override
+                      public void onReadyForSpeech(Bundle params) {
+                          isListening = true;
+                          String msg = "ta-IN".equals(useLang)
+                              ? "🎤 தமிழில் பேசுங்கள்..."
+                              : "🎤 Listening...";
+                          webView.post(() -> webView.evaluateJavascript(
+                              "typeof showToast === 'function' && showToast(" + JSONObject.quote(msg) + ");", null));
+                      }
+
+                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onRmsChanged(float rmsdB) {}
+                      @Override public void onBufferReceived(byte[] buffer) {}
+
+                      @Override
+                      public void onEndOfSpeech() {
+                          isListening = false;
+                      }
+
+                      @Override
+                      public void onError(int error) {
+                          isListening = false;
+                          String errMsg = "cancelled";
+                          if (error == SpeechRecognizer.ERROR_NO_MATCH) errMsg = "குரல் புரியவில்லை, மீண்டும் சொல்லுங்க";
+                          else if (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) errMsg = "குரல் கேட்கவில்லை";
+                          else if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) errMsg = "Internet check pannunga";
+                          else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) errMsg = "Mic permission Allow kudunga";
+                          final String finalErr = errMsg;
+                          webView.post(() -> webView.evaluateJavascript(
+                              "window.onAndroidVoiceError && window.onAndroidVoiceError(" + JSONObject.quote(finalErr) + ");", null));
+                      }
+
+                      @Override
+                      public void onResults(Bundle results) {
+                          isListening = false;
+                          ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (matches != null && !matches.isEmpty()) {
+                              final String json = new JSONArray(matches).toString();
+                              webView.post(() -> webView.evaluateJavascript(
+                                  "window.onAndroidVoiceResult && window.onAndroidVoiceResult(" + JSONObject.quote(json) + ");", null));
+                          } else {
+                              webView.post(() -> webView.evaluateJavascript(
+                                  "window.onAndroidVoiceError && window.onAndroidVoiceError('குரல் புரியவில்லை');", null));
+                          }
+                      }
+
+                      @Override public void onPartialResults(Bundle partialResults) {}
+                      @Override public void onEvent(int eventType, Bundle params) {}
+                  });
+
+                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang);
+                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, useLang);
+                  intent.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true);
+                  intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                  intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+
+                  isListening = true;
+                  speechRecognizer.startListening(intent);
               }
 
               private void initNativeClickSounds() {
@@ -300,7 +394,6 @@ jobs:
                   int dataSize = numSamples * 2;
                   byte[] wav = new byte[44 + dataSize];
 
-                  // Standard 16-bit mono PCM WAV header
                   wav[0]='R'; wav[1]='I'; wav[2]='F'; wav[3]='F';
                   putIntLE(wav, 4, 36 + dataSize);
                   wav[8]='W'; wav[9]='A'; wav[10]='V'; wav[11]='E';
@@ -364,24 +457,29 @@ jobs:
                   @JavascriptInterface
                   public void startVoice(final String lang) {
                       runOnUiThread(() -> {
-                          String useLang = (lang != null && !lang.isEmpty()) ? lang : "ta-IN";
-                          Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang);
-                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, useLang);
-                          intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-                          intent.putExtra(RecognizerIntent.EXTRA_PROMPT,
-                              "ta-IN".equals(useLang)
-                                  ? "தமிழில் பேசுங்கள்... (எ.கா: 500 கூட்டல் 200)"
-                                  : "Speak calculation... (e.g. 500 plus 18 percent)");
-                          try {
-                              startActivityForResult(intent, VOICE_REQ);
-                          } catch (ActivityNotFoundException e) {
-                              webView.evaluateJavascript(
-                                  "window.onAndroidVoiceError && window.onAndroidVoiceError('Google Voice Typing not installed');",
-                                  null);
+                          if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                              != PackageManager.PERMISSION_GRANTED) {
+                              pendingVoiceLang = (lang != null && !lang.isEmpty()) ? lang : "ta-IN";
+                              requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, AUDIO_PERM_REQ);
+                              return;
                           }
+                          startSilentVoice(lang);
                       });
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == AUDIO_PERM_REQ && pendingVoiceLang != null) {
+                      String lang = pendingVoiceLang;
+                      pendingVoiceLang = null;
+                      if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                          startSilentVoice(lang);
+                      } else {
+                          webView.post(() -> webView.evaluateJavascript(
+                              "window.onAndroidVoiceError && window.onAndroidVoiceError('Mic permission Allow kudunga');", null));
+                      }
                   }
               }
 
@@ -393,25 +491,15 @@ jobs:
                           ? new Uri[]{ data.getData() } : null;
                       fileCallback.onReceiveValue(result);
                       fileCallback = null;
-                  } else if (requestCode == VOICE_REQ) {
-                      if (resultCode == Activity.RESULT_OK && data != null) {
-                          ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                          if (matches != null && !matches.isEmpty()) {
-                              String json = new JSONArray(matches).toString();
-                              webView.evaluateJavascript(
-                                  "window.onAndroidVoiceResult && window.onAndroidVoiceResult(" + JSONObject.quote(json) + ");",
-                                  null);
-                              return;
-                          }
-                      }
-                      webView.evaluateJavascript(
-                          "window.onAndroidVoiceError && window.onAndroidVoiceError('cancelled');",
-                          null);
                   }
               }
 
               @Override
               protected void onDestroy() {
+                  if (speechRecognizer != null) {
+                      speechRecognizer.destroy();
+                      speechRecognizer = null;
+                  }
                   if (soundPool != null) {
                       soundPool.release();
                       soundPool = null;
